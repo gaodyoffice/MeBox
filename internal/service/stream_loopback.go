@@ -100,12 +100,20 @@ func loopbackHostname(host string) bool {
 	return ip.IsLoopback() || ip.IsUnspecified()
 }
 
-// loopbackInternalEndpoints 汇总「已配置的 OpenList 端点」的 host:port：
-// 全局 strm.base_url，以及各网盘账号 config 里的 server / url / api_url /
-// webdav_url。只有命中这里的回环地址才认为是「本机自己的 OpenList」，避免把
-// 第三方（别的机器）的回环地址也当成自家端点。
-func loopbackInternalEndpoints(ctx context.Context, repo *repository.Container) map[string]struct{} {
-	out := make(map[string]struct{}, 4)
+// loopbackEndpoint 是配置里的一个本机 OpenList 端点。
+type loopbackEndpoint struct {
+	scheme string
+	host   string // 含端口，如 localhost:5244
+}
+
+// loopbackEndpoints 汇总「本机 OpenList 端点」，按**端口**归一化。
+//
+// 回环别名（localhost / 127.0.0.0/8 / ::1）是同一台机器的同一个监听口，只有
+// 端口能区分服务。v1 按 host:port 字符串精确比对，于是 .strm 里用 127.0.0.1
+// 写的那批（生产库 272 条）被判成「外部目标」，直接播不了。这里只收回环配置、
+// 按端口建索引，并记住配置里的 scheme+host 供后续规范化使用。
+func loopbackEndpoints(ctx context.Context, repo *repository.Container) map[string]loopbackEndpoint {
+	out := make(map[string]loopbackEndpoint, 4)
 	add := func(raw string) {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -118,9 +126,20 @@ func loopbackInternalEndpoints(ctx context.Context, repo *repository.Container) 
 		if err != nil || u.Host == "" {
 			return
 		}
-		if hp := canonicalHostPort(u); hp != "" {
-			out[hp] = struct{}{}
+		// 只收回环配置：strm.base_url 若配成局域网地址，那台机器的同端口不该让
+		// 我们把 127.0.0.1:<port> 当成自家 OpenList。
+		if !loopbackHostname(u.Hostname()) {
+			return
 		}
+		port := endpointPort(u)
+		if port == "" {
+			return
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if scheme == "" {
+			scheme = "http"
+		}
+		out[port] = loopbackEndpoint{scheme: scheme, host: u.Host}
 	}
 	if repo != nil && repo.Setting != nil {
 		if v, err := repo.Setting.Get(ctx, StrmSettingBaseURL); err == nil {
@@ -147,8 +166,48 @@ func loopbackInternalEndpoints(ctx context.Context, repo *repository.Container) 
 	return out
 }
 
+// endpointPort 归一化端口：没显式写端口时按 scheme 补 80/443。
+func endpointPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := strings.TrimSpace(u.Port()); port != "" {
+		return port
+	}
+	if strings.EqualFold(strings.TrimSpace(u.Scheme), "https") {
+		return "443"
+	}
+	return "80"
+}
+
+// loopbackEndpointFor 判断目标是否指向某个本机端点：host 是回环，且端口在已
+// 配置集合里。命中返回该端点（供规范化用），不命中返回 false。
+func loopbackEndpointFor(endpoints map[string]loopbackEndpoint, u *url.URL) (loopbackEndpoint, bool) {
+	if u == nil || len(endpoints) == 0 || !loopbackHostname(u.Hostname()) {
+		return loopbackEndpoint{}, false
+	}
+	ep, ok := endpoints[endpointPort(u)]
+	return ep, ok
+}
+
+// normalizeLoopbackTarget 把目标对齐到配置端点：scheme 与 host 换成配置里的
+// 那一个，路径与查询串原样保留。
+//
+// 为什么要换：OpenList 的 Host 白名单、自签证书名与它自己的重定向基址都是按
+// 配置值写的。拿别名（127.0.0.1 / ::1）去 HEAD 可能被 403，或者被 301 到配置
+// host 上多跳一次。统一成配置值后，请求头、证书、Location 基址都对得上。
+func normalizeLoopbackTarget(u *url.URL, ep loopbackEndpoint) *url.URL {
+	if u == nil || ep.host == "" {
+		return u
+	}
+	clone := *u
+	clone.Scheme = ep.scheme
+	clone.Host = ep.host
+	return &clone
+}
+
 // isInternalLoopbackPlayTarget 报告播放目标是否指向「本机上的 OpenList 端点」：
-// host 是回环且 host:port 命中已配置端点。
+// host 是回环且端口命中已配置端点（回环别名互认）。
 //
 // 本服务自己的播放端点（/api/strm/play/… 等）不在此列：它们由
 // normalizeCloudPlayTarget 相对化后重新指向当前请求的 host，比在服务端多跳
@@ -161,33 +220,14 @@ func isInternalLoopbackPlayTarget(ctx context.Context, repo *repository.Containe
 	if isPlaybackAPIPath(u.Path) {
 		return false
 	}
-	if !loopbackHostname(u.Hostname()) {
-		return false
-	}
-	endpoints := loopbackInternalEndpoints(ctx, repo)
-	if len(endpoints) == 0 {
-		return false
-	}
-	_, ok := endpoints[canonicalHostPort(u)]
+	_, ok := loopbackEndpointFor(loopbackEndpoints(ctx, repo), u)
 	return ok
 }
 
-// pointsAtLocalEndpoint 判断一个绝对地址是否仍然指向本机端点（回环 + 命中
-// 已配置端点）。跟随过程中用它区分「还在 OpenList 内部跳」与「已经到 CDN」。
-func pointsAtLocalEndpoint(u *url.URL, endpoints map[string]struct{}) bool {
-	if u == nil || !loopbackHostname(u.Hostname()) {
-		return false
-	}
-	_, ok := endpoints[canonicalHostPort(u)]
-	return ok
-}
-
-// followLoopbackPlaybackTarget 在服务端对回环目标跟随 3xx，返回可交给客户端
-// 的绝对地址；跟不到 CDN 直链时返回错误，由调用方走代理兜底。
-func followLoopbackPlaybackTarget(ctx context.Context, repo *repository.Container, raw, userAgent string) (string, error) {
-	endpoints := loopbackInternalEndpoints(ctx, repo)
-	current, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || current == nil || current.Host == "" {
+// followLoopbackTarget 在服务端对（已规范化的）回环目标跟随 3xx，返回可交给
+// 客户端的绝对地址；跟不到 CDN 直链时返回错误，由调用方走代理/502 兜底。
+func (s *StreamService) followLoopbackTarget(ctx context.Context, current *url.URL, endpoints map[string]loopbackEndpoint, userAgent string) (string, error) {
+	if current == nil || current.Host == "" {
 		return "", errors.New("无效的播放目标")
 	}
 	var lastErr error
@@ -205,22 +245,26 @@ func followLoopbackPlaybackTarget(ctx context.Context, repo *repository.Containe
 		if err != nil {
 			return "", fmt.Errorf("解析 CDN 跳转地址失败: %w", err)
 		}
-		switch {
-		case !loopbackHostname(next.Hostname()):
+		if !loopbackHostname(next.Hostname()) {
 			// 已经跳离本机：公网 CDN 直链，与局域网 IP 无关，可直接交给客户端。
 			if scheme := strings.ToLower(strings.TrimSpace(next.Scheme)); scheme != "http" && scheme != "https" {
 				return "", fmt.Errorf("CDN 跳转地址协议不支持: %s", next.Scheme)
 			}
 			return next.String(), nil
-		case pointsAtLocalEndpoint(next, endpoints):
-			// 还在 OpenList 内部跳（相对 Location / 换端口前的旧写法），继续跟。
-			current = next
-			lastErr = fmt.Errorf("回环目标仍在跳向本机端点: %s", current.Host)
-		default:
-			// 跳到了另一个回环地址：不是配置里的端点，但客户端同样连不上，
-			// 不能下发；交给服务端代理去取。
+		}
+		ep, ok := loopbackEndpointFor(endpoints, next)
+		if !ok {
+			// 跳到了另一个回环地址（端口不在配置里）：客户端同样连不上，不能下发。
 			return "", fmt.Errorf("回环目标跳向了另一个本机地址: %s", next.Host)
 		}
+		aligned := normalizeLoopbackTarget(next, ep)
+		if s != nil && s.log != nil && aligned.String() != next.String() {
+			s.log.Debug("strm redirect endpoint normalized",
+				zap.String("from", loggablePlayTarget(next.String())),
+				zap.String("to", loggablePlayTarget(aligned.String())))
+		}
+		current = aligned
+		lastErr = fmt.Errorf("回环目标仍在跳向本机端点: %s", current.Host)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("回环目标重定向次数过多")
@@ -502,10 +546,29 @@ func parsePlaybackExpiryValue(raw string, now time.Time) (time.Time, bool) {
 
 // resolveLoopbackDirectURL 把回环目标换成 CDN 直链，走「短 TTL 缓存 → 服务端
 // 跟随一次」。失败不写缓存：宁可下次重新换链，也不要把偶发故障记成结论。
+//
+// 入口先把目标对齐到配置端点（回环别名互认后的 canonical 形式），缓存键也用
+// 对齐后的地址：这样 .strm 里写 localhost 和写 127.0.0.1 的同一条片共享一条
+// 缓存，不会因为别名不同各换一次链。
 func (s *StreamService) resolveLoopbackDirectURL(ctx context.Context, raw, userAgent string) (string, error) {
 	raw = strings.TrimSpace(raw)
+	endpoints := loopbackEndpoints(ctx, s.repo)
+	current, err := url.Parse(raw)
+	if err != nil || current == nil || current.Host == "" {
+		return "", errors.New("无效的播放目标")
+	}
+	if ep, ok := loopbackEndpointFor(endpoints, current); ok {
+		aligned := normalizeLoopbackTarget(current, ep)
+		if s.log != nil && aligned.String() != current.String() {
+			s.log.Debug("strm redirect endpoint normalized",
+				zap.String("from", loggablePlayTarget(current.String())),
+				zap.String("to", loggablePlayTarget(aligned.String())))
+		}
+		current = aligned
+	}
+	target := current.String()
 	ttl := loopbackDirectLinkCacheTTL(ctx, s.repo)
-	key := loopbackDirectLinkCacheKey(raw)
+	key := loopbackDirectLinkCacheKey(target)
 	now := time.Now()
 	if ttl > 0 && key != "" {
 		cached, state := loopbackDirectLinkCache.get(key, now, loopbackDirectLinkCacheExpiryMargin)
@@ -513,27 +576,27 @@ func (s *StreamService) resolveLoopbackDirectURL(ctx context.Context, raw, userA
 		case loopbackCacheHit:
 			if s.log != nil {
 				s.log.Info("strm redirect cache_hit",
-					zap.String("target", loggablePlayTarget(raw)),
+					zap.String("target", loggablePlayTarget(target)),
 					zap.Duration("ttl", ttl))
 			}
 			return cached, nil
 		case loopbackCacheNearExpiry:
 			if s.log != nil {
 				s.log.Info("strm redirect cache_near_expiry",
-					zap.String("target", loggablePlayTarget(raw)),
+					zap.String("target", loggablePlayTarget(target)),
 					zap.Int("margin_seconds", int(loopbackDirectLinkCacheExpiryMargin/time.Second)))
 			}
 		default:
 			if s.log != nil {
 				s.log.Info("strm redirect cache_miss",
-					zap.String("target", loggablePlayTarget(raw)),
+					zap.String("target", loggablePlayTarget(target)),
 					zap.Duration("ttl", ttl))
 			}
 		}
 	}
-	resolved, err := followLoopbackPlaybackTarget(ctx, s.repo, raw, userAgent)
-	if err != nil || resolved == "" {
-		return "", err
+	resolved, followErr := s.followLoopbackTarget(ctx, current, endpoints, userAgent)
+	if followErr != nil || resolved == "" {
+		return "", followErr
 	}
 	if ttl > 0 && key != "" {
 		loopbackDirectLinkCache.set(key, resolved, ttl, now)
@@ -651,53 +714,32 @@ func (s *StreamService) serveLoopbackPlaybackTarget(w http.ResponseWriter, r *ht
 	return true, ErrCloudDirectLinkUnavailable
 }
 
-// avoidLoopbackRedirect 是最后一道网：任何要 302 给客户端的绝对地址，只要
-// host 是回环/通配地址就换成请求方 host。
-func (s *StreamService) avoidLoopbackRedirect(target string, r *http.Request) string {
+// guardLoopbackRedirect 是最后一道网：绝对地址只要 host 是回环/通配，就绝不
+// 下发——客户端拿到会去连它自己的回环口。
+//
+// v1 在这里把 host 换成请求 host，结果客户端被引到 MeBox 自己的 /d/...（服务端
+// 没有这个路由），必然 404；现场 23:15:27 那条 reason=loopback_target_rewritten
+// 就是这么来的。现在改成返回 ok=false，由调用方写 502。
+func guardLoopbackRedirect(target string) (string, bool) {
 	u, err := url.Parse(strings.TrimSpace(target))
 	if err != nil || u == nil || !u.IsAbs() || !loopbackHostname(u.Hostname()) {
-		return target
+		return target, true
 	}
-	rewritten := rewriteLoopbackRedirectHost(target, r)
-	if rewritten == target {
-		return target
-	}
-	if s != nil && s.log != nil {
-		s.log.Warn("strm redirect fallback",
-			zap.String("reason", "loopback_target_rewritten"),
-			zap.String("from", loggablePlayTarget(target)),
-			zap.String("to", loggablePlayTarget(rewritten)))
-	}
-	return rewritten
+	return target, false
 }
 
-// rewriteLoopbackRedirectHost 把绝对地址的 host 换成当前请求的 host。
-func rewriteLoopbackRedirectHost(raw string, r *http.Request) string {
-	if r == nil {
-		return raw
+// respondLoopbackUnavailable 写 502 + 可操作文案，并记一条 warn（字段固定为
+// reason / proxy_fallback / target，target 已去掉查询串，签名不进日志）。
+func (s *StreamService) respondLoopbackUnavailable(w http.ResponseWriter, raw, reason, proxyState string, cause error) error {
+	if s != nil && s.log != nil {
+		s.log.Warn("strm redirect unavailable",
+			zap.String("reason", reason),
+			zap.String("proxy_fallback", proxyState),
+			zap.String("target", loggablePlayTarget(raw)),
+			zap.Error(cause))
 	}
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u == nil || !u.IsAbs() {
-		return raw
-	}
-	scheme := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if scheme == "" {
-		if r.TLS != nil {
-			scheme = "https"
-		} else {
-			scheme = "http"
-		}
-	}
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if host == "" {
-		host = r.Host
-	}
-	if host == "" {
-		return raw
-	}
-	u.Scheme = scheme
-	u.Host = host
-	return u.String()
+	writeCloudDirectLinkUnavailable(w)
+	return ErrCloudDirectLinkUnavailable
 }
 
 // loggablePlayTarget 去掉查询串再进日志：CDN/OpenList 的签名与令牌都在 query

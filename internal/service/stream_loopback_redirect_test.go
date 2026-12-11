@@ -7,12 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/truewhile/MeBox/internal/config"
 	"github.com/truewhile/MeBox/internal/service/cloud"
@@ -721,6 +724,126 @@ func TestLoopbackPrewarmFillsDirectLinkCache(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(hits); n != 1 {
 		t.Fatalf("HEAD after playback = %d, want 1 total (prewarm result must be reused)", n)
+	}
+}
+
+// 回环别名互认：配置里写 localhost:5244、.strm 里写 127.0.0.1:5244，必须认成同一个
+// 端点（生产库有 272 条是这种写法）；并且发给 OpenList 的请求要规范化成配置里的
+// host，而不是别名。
+func TestLoopbackPlaybackMatchesLoopbackAliasesByPort(t *testing.T) {
+	withLoopbackCacheTTL(t, 0)
+	var hits int32
+	var seenHost string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		seenHost = r.Host
+		w.Header().Set("Location", cdnWithExpiry(10*time.Minute))
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+	port, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repos := directRedirectTestRepo(t)
+	if err := repos.Setting.Set(t.Context(), StrmSettingBaseURL, "http://localhost:"+port.Port()); err != nil {
+		t.Fatal(err)
+	}
+	// 目标用别名 127.0.0.1 写，配置用 localhost —— 端口相同即同一个端点。
+	seedCloudSTRMMedia(t, repos, "loop-alias", "http://127.0.0.1:"+port.Port()+"/d/library/SHOW-1001.mp4")
+	svc := NewStreamService(&config.Config{}, zap.NewNop(), repos, nil)
+
+	code, loc := serveAndLocation(t, svc, "loop-alias")
+	if code != http.StatusFound {
+		t.Fatalf("status = %d, want 302 (alias must be treated as the same endpoint)", code)
+	}
+	if !strings.HasPrefix(loc, "https://cdn.example.test/") {
+		t.Fatalf("Location = %q, want the CDN link", loc)
+	}
+	if n := atomic.LoadInt32(&hits); n != 1 {
+		t.Fatalf("OpenList HEAD count = %d, want 1", n)
+	}
+	if seenHost != "localhost:"+port.Port() {
+		t.Fatalf("OpenList saw Host %q, want the configured endpoint host%q", seenHost, "localhost:"+port.Port())
+	}
+}
+
+// 端口不在配置集合里就不是「本机端点」：既不跟随后台，也绝不把回环地址下发。
+func TestLoopbackPlaybackDifferentPortIsNotInternal(t *testing.T) {
+	withLoopbackCacheTTL(t, 0)
+	var otherHits int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		atomic.AddInt32(&otherHits, 1)
+	}))
+	defer other.Close()
+
+	openList, _ := fakeOpenListRedirect(t, cdnWithExpiry(10*time.Minute))
+	repos := directRedirectTestRepo(t)
+	if err := repos.Setting.Set(t.Context(), StrmSettingBaseURL, openList.URL); err != nil {
+		t.Fatal(err)
+	}
+	target := other.URL + "/d/library/SHOW-1001.mp4"
+	seedCloudSTRMMedia(t, repos, "loop-other-port", target)
+	svc := NewStreamService(&config.Config{}, zap.NewNop(), repos, nil)
+
+	code, loc := serveAndLocation(t, svc, "loop-other-port")
+	if n := atomic.LoadInt32(&otherHits); n != 0 {
+		t.Fatalf("other-port server got %d requests, want 0 (port not in configured endpoints)", n)
+	}
+	if code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (never hand a loopback address to the client)", code)
+	}
+	if loc != "" {
+		t.Fatalf("Location = %q, want none", loc)
+	}
+}
+
+// 跟随失败 + 默认（不代理）：502，且日志字段能让人一眼看出是「换链失败、不是配置错」。
+func TestLoopbackPlaybackReturns502WhenFollowFailsAndProxyDisabled(t *testing.T) {
+	withLoopbackCacheTTL(t, 0)
+	openList := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	base := openList.URL
+	openList.Close()
+
+	repos := directRedirectTestRepo(t)
+	if err := repos.Setting.Set(t.Context(), StrmSettingBaseURL, base); err != nil {
+		t.Fatal(err)
+	}
+	target := base + "/d/library/SHOW-1001.mp4?sign=abc"
+	seedCloudSTRMMedia(t, repos, "loop-502", target)
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	var proxyCalls int32
+	svc := NewStreamService(&config.Config{}, zap.New(core), repos, nil).
+		SetStrmDirectProxy(func(context.Context, http.ResponseWriter, *http.Request, *cloud.DirectLink) error {
+			atomic.AddInt32(&proxyCalls, 1)
+			return nil
+		})
+
+	code, loc := serveAndLocation(t, svc, "loop-502")
+	if code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", code)
+	}
+	if loc != "" {
+		t.Fatalf("Location = %q, want none", loc)
+	}
+	if n := atomic.LoadInt32(&proxyCalls); n != 0 {
+		t.Fatalf("proxy calls = %d, want 0 (fallback disabled by default)", n)
+	}
+	entries := logs.FilterMessage("strm redirect unavailable").All()
+	if len(entries) != 1 {
+		t.Fatalf("warn entries = %d, want 1", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if fields["reason"] != "follow_failed" {
+		t.Fatalf("reason = %v, want follow_failed", fields["reason"])
+	}
+	if fields["proxy_fallback"] != "disabled" {
+		t.Fatalf("proxy_fallback = %v, want disabled", fields["proxy_fallback"])
+	}
+	if target, _ := fields["target"].(string); strings.Contains(target, "?") || strings.Contains(target, "sign") {
+		t.Fatalf("log target = %q, must not carry the query/signature", target)
 	}
 }
 
