@@ -1,0 +1,683 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/truewhile/MeBox/internal/repository"
+	"github.com/truewhile/MeBox/internal/service/cloud"
+)
+
+// 回环播放目标不外泄。
+//
+// .strm 内容是扫描时写死的：OpenList 端点如果配成回环地址（localhost /
+// 127.0.0.0/8 / ::1），生成出来的播放地址就指向这台机器自己。本机访问没问题，
+// 但局域网里的手机/电视跟着 302 去连 localhost，连的是**它自己**的回环口，必然
+// 被拒（客户端侧表现为每 5 秒重试一次）。
+//
+// 处置按「能播优先」的顺序：
+//  1. 服务端跟随一次 302，把 CDN 直链交给客户端（CDN 是公网绝对地址，与
+//     局域网 IP 无关，天然免疫 DHCP 换 IP）；
+//  2. 跟随失败 → 退回本服务的流式代理，客户端只认 MeBox 自己的地址；
+//  3. 都失败 → 把 host 换成当前请求的 host，绝不把回环地址交给客户端。
+const (
+	// loopbackProbeTimeout 是「服务端跟随回环目标」的总等待上限。起播是同步
+	// 阻塞路径：宁可超时退回代理，也不能把播放卡在探测上。
+	loopbackProbeTimeout = 5 * time.Second
+	// loopbackProbeMaxHops 是跟随跳数上限。OpenList → CDN 正常只有一跳；给到
+	// 3 是为了容纳「相对 Location 再跳一次」的部署，同时防环状重定向。
+	loopbackProbeMaxHops = 3
+	// loopbackDirectLinkCacheCapacity 是「回环目标 → CDN 直链」缓存条数上限。
+	// 256 条覆盖一个媒体库的常见播放面（每条约 200 字节），超出按最早过期淘汰。
+	loopbackDirectLinkCacheCapacity = 256
+	// loopbackDirectLinkCacheDefaultTTL 是缓存默认寿命。CDN 直链本身有几十分钟
+	// 有效期，60 秒只用来吃掉「起播 + 拖动重连 + 多客户端同片」这类集中请求。
+	loopbackDirectLinkCacheDefaultTTL = 60 * time.Second
+	// loopbackDirectLinkCacheMaxTTL 是设置项的上限：超过这个值就没有意义了，
+	// 直链本身可能已经过期，缓存住反而把「过期链」发给客户端。
+	loopbackDirectLinkCacheMaxTTL = time.Hour
+	// loopbackDirectLinkCacheExpiryMargin 是「CDN 自己快过期」的余量：命中的链
+	// 剩余寿命不足 30 秒就当作未命中重新换一次，避免客户端刚起播就被 CDN 403。
+	loopbackDirectLinkCacheExpiryMargin = 30 * time.Second
+)
+
+// loopbackDirectLinkCacheTTLForTest 仅测试用：非 0 时覆盖设置项里的 TTL，
+// 用来验证「过期后重新换链」而不必等 60 秒。
+var loopbackDirectLinkCacheTTLForTest time.Duration
+
+// loopbackProbeClient 只用于探测回环端点：不读响应体、自己控制跳数。
+var loopbackProbeClient = &http.Client{
+	Timeout: loopbackProbeTimeout,
+	Transport: &http.Transport{
+		// 回环/内网地址绝不能走系统代理：代理多半在另一台机器上，它看到的
+		// 127.0.0.1 是代理自己。
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		TLSClientConfig:     outboundTLSConfig(),
+		TLSHandshakeTimeout: 5 * time.Second,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     30 * time.Second,
+	},
+	// 一旦 Location 指向外部 CDN 就立刻返回，不去拉它的响应体：探测里读一次
+	// 大文件等于白白拉一遍片头。
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// loopbackHostname 判断 host 是否只对本机有意义：localhost / 127.0.0.0/8 /
+// ::1，以及通配地址 0.0.0.0 / ::（客户端拿到同样是连自己）。
+func loopbackHostname(host string) bool {
+	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsUnspecified()
+}
+
+// loopbackInternalEndpoints 汇总「已配置的 OpenList 端点」的 host:port：
+// 全局 strm.base_url，以及各网盘账号 config 里的 server / url / api_url /
+// webdav_url。只有命中这里的回环地址才认为是「本机自己的 OpenList」，避免把
+// 第三方（别的机器）的回环地址也当成自家端点。
+func loopbackInternalEndpoints(ctx context.Context, repo *repository.Container) map[string]struct{} {
+	out := make(map[string]struct{}, 4)
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + strings.TrimPrefix(raw, "//")
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return
+		}
+		if hp := canonicalHostPort(u); hp != "" {
+			out[hp] = struct{}{}
+		}
+	}
+	if repo != nil && repo.Setting != nil {
+		if v, err := repo.Setting.Get(ctx, StrmSettingBaseURL); err == nil {
+			add(v)
+		}
+	}
+	if repo != nil && repo.StrmAccount != nil {
+		if accounts, err := repo.StrmAccount.List(ctx); err == nil {
+			for i := range accounts {
+				raw := strings.TrimSpace(accounts[i].Config)
+				if raw == "" {
+					continue
+				}
+				cfg := map[string]string{}
+				if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+					continue
+				}
+				for _, key := range []string{"server", "url", "api_url", "webdav_url"} {
+					add(cfg[key])
+				}
+			}
+		}
+	}
+	return out
+}
+
+// isInternalLoopbackPlayTarget 报告播放目标是否指向「本机上的 OpenList 端点」：
+// host 是回环且 host:port 命中已配置端点。
+//
+// 本服务自己的播放端点（/api/strm/play/… 等）不在此列：它们由
+// normalizeCloudPlayTarget 相对化后重新指向当前请求的 host，比在服务端多跳
+// 一次更可靠。
+func isInternalLoopbackPlayTarget(ctx context.Context, repo *repository.Container, raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || u.Host == "" {
+		return false
+	}
+	if isPlaybackAPIPath(u.Path) {
+		return false
+	}
+	if !loopbackHostname(u.Hostname()) {
+		return false
+	}
+	endpoints := loopbackInternalEndpoints(ctx, repo)
+	if len(endpoints) == 0 {
+		return false
+	}
+	_, ok := endpoints[canonicalHostPort(u)]
+	return ok
+}
+
+// pointsAtLocalEndpoint 判断一个绝对地址是否仍然指向本机端点（回环 + 命中
+// 已配置端点）。跟随过程中用它区分「还在 OpenList 内部跳」与「已经到 CDN」。
+func pointsAtLocalEndpoint(u *url.URL, endpoints map[string]struct{}) bool {
+	if u == nil || !loopbackHostname(u.Hostname()) {
+		return false
+	}
+	_, ok := endpoints[canonicalHostPort(u)]
+	return ok
+}
+
+// followLoopbackPlaybackTarget 在服务端对回环目标跟随 3xx，返回可交给客户端
+// 的绝对地址；跟不到 CDN 直链时返回错误，由调用方走代理兜底。
+func followLoopbackPlaybackTarget(ctx context.Context, repo *repository.Container, raw, userAgent string) (string, error) {
+	endpoints := loopbackInternalEndpoints(ctx, repo)
+	current, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || current == nil || current.Host == "" {
+		return "", errors.New("无效的播放目标")
+	}
+	var lastErr error
+	for hop := 0; hop < loopbackProbeMaxHops; hop++ {
+		status, location, err := probePlaybackTarget(ctx, current.String(), userAgent)
+		if err != nil {
+			return "", err
+		}
+		if location == "" {
+			// 200/206：OpenList 自己在发文件（本地存储 / 代理模式）。地址仍
+			// 是回环，客户端拿不到，只能交给服务端代理。
+			return "", fmt.Errorf("回环目标直接返回 http %d，没有可用的 CDN 跳转", status)
+		}
+		next, err := current.Parse(location)
+		if err != nil {
+			return "", fmt.Errorf("解析 CDN 跳转地址失败: %w", err)
+		}
+		switch {
+		case !loopbackHostname(next.Hostname()):
+			// 已经跳离本机：公网 CDN 直链，与局域网 IP 无关，可直接交给客户端。
+			if scheme := strings.ToLower(strings.TrimSpace(next.Scheme)); scheme != "http" && scheme != "https" {
+				return "", fmt.Errorf("CDN 跳转地址协议不支持: %s", next.Scheme)
+			}
+			return next.String(), nil
+		case pointsAtLocalEndpoint(next, endpoints):
+			// 还在 OpenList 内部跳（相对 Location / 换端口前的旧写法），继续跟。
+			current = next
+			lastErr = fmt.Errorf("回环目标仍在跳向本机端点: %s", current.Host)
+		default:
+			// 跳到了另一个回环地址：不是配置里的端点，但客户端同样连不上，
+			// 不能下发；交给服务端代理去取。
+			return "", fmt.Errorf("回环目标跳向了另一个本机地址: %s", next.Host)
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("回环目标重定向次数过多")
+	}
+	return "", lastErr
+}
+
+// probePlaybackTarget 发一次 HEAD 取状态码与 Location；服务不支持 HEAD 时
+// 用「只要 1 个字节」的 GET 重试。
+func probePlaybackTarget(ctx context.Context, raw, userAgent string) (int, string, error) {
+	status, location, err := doProbePlaybackTarget(ctx, http.MethodHead, raw, userAgent)
+	if err != nil {
+		return 0, "", err
+	}
+	if status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+		return doProbePlaybackTarget(ctx, http.MethodGet, raw, userAgent)
+	}
+	return status, location, nil
+}
+
+func doProbePlaybackTarget(ctx context.Context, method, raw, userAgent string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, method, raw, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	req.Header.Set("Accept", "*/*")
+	if method == http.MethodGet {
+		req.Header.Set("Range", "bytes=0-0")
+	}
+	if ua := strings.TrimSpace(userAgent); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	resp, err := loopbackProbeClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	location := ""
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		location = strings.TrimSpace(resp.Header.Get("Location"))
+	}
+	return resp.StatusCode, location, nil
+}
+
+// ErrCloudDirectLinkUnavailable 表示播放目标指向本机 OpenList 端点、服务端
+// 换不到 CDN 直链，且没有开启「服务端转发流量」兜底。
+//
+// 这是**上游换链失败**，不是配置错：默认宁可报错也不偷吃服务器带宽（转发一部
+// 4K 片等于把上行带宽和 CPU 全押在这台机器上，多人同时看会直接拖死）。
+var ErrCloudDirectLinkUnavailable = errors.New(
+	"上游直链获取失败：服务端换不到 CDN 直链，请检查 OpenList 是否在线、网盘账号是否失效；" +
+		"如需由本服务转发媒体流量（会占用服务器带宽），请开启设置项 " + StrmSettingAllowProxyFallback)
+
+// allowLoopbackProxyFallback 报告管理员是否允许「服务端转发媒体流量」兜底。
+// 未配置/配置非法一律按关闭处理：默认不吃带宽。
+func allowLoopbackProxyFallback(ctx context.Context, repo *repository.Container) bool {
+	raw, ok := settingValue(ctx, repo, StrmSettingAllowProxyFallback)
+	if !ok {
+		return false
+	}
+	return parseBoolSetting(raw, false)
+}
+
+// writeCloudDirectLinkUnavailable 把「换不到直链且不允许转发」写成 502，
+// 文案是可操作的（先查上游、再决定要不要开转发）。
+func writeCloudDirectLinkUnavailable(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	setCloudRedirectNoStore(w)
+	w.WriteHeader(http.StatusBadGateway)
+	_, _ = io.WriteString(w, ErrCloudDirectLinkUnavailable.Error()+"\n")
+}
+
+// loopbackDirectLinkEntry 是一条缓存：换到的 CDN 直链、CDN 自己的过期时刻
+// （解析不到则为零值）、缓存条目过期时刻。
+type loopbackDirectLinkEntry struct {
+	url       string
+	expiresAt time.Time
+	expires   time.Time
+}
+
+// loopbackCacheLookup 是缓存查询结果，用来区分「没有」与「快过期」两种未命中，
+// 后者要单独打日志，否则排查时看不出为什么明明有缓存还去换了链。
+type loopbackCacheLookup int
+
+const (
+	loopbackCacheMiss loopbackCacheLookup = iota
+	loopbackCacheHit
+	loopbackCacheNearExpiry
+)
+
+// loopbackDirectLinkCacheStore 是「本机 OpenList 目标 → CDN 直链」的短 TTL 缓存。
+//
+// 选 map + sync.Mutex 而不是 sync.Map：这张表需要「过期清扫 + 容量上限 256 +
+// 按最早过期淘汰」，sync.Map 没有原子遍历删除，还得自己再套一层锁和计数，反而
+// 更绕；命中路径只有一次哈希查找，播放是「每次起播一次」的 QPS，锁竞争可忽略。
+type loopbackDirectLinkCacheStore struct {
+	mu      sync.Mutex
+	entries map[string]loopbackDirectLinkEntry
+}
+
+var loopbackDirectLinkCache = &loopbackDirectLinkCacheStore{entries: map[string]loopbackDirectLinkEntry{}}
+
+func (c *loopbackDirectLinkCacheStore) get(key string, now time.Time, margin time.Duration) (string, loopbackCacheLookup) {
+	if c == nil || key == "" {
+		return "", loopbackCacheMiss
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return "", loopbackCacheMiss
+	}
+	if !entry.expires.After(now) {
+		delete(c.entries, key)
+		return "", loopbackCacheMiss
+	}
+	// CDN 自己的签名快到期了就不能再发：客户端拿到的是「还有 20 秒寿命」的链，
+	// 起播一缓冲就 403，比直接重新换链更糟。
+	if !entry.expiresAt.IsZero() && entry.expiresAt.Sub(now) < margin {
+		delete(c.entries, key)
+		return "", loopbackCacheNearExpiry
+	}
+	return entry.url, loopbackCacheHit
+}
+
+func (c *loopbackDirectLinkCacheStore) set(key, targetURL string, ttl time.Duration, now time.Time) {
+	if c == nil || key == "" || targetURL == "" || ttl <= 0 {
+		return
+	}
+	expiresAt := time.Time{}
+	if parsed, err := url.Parse(targetURL); err == nil && parsed != nil {
+		expiresAt = playbackTargetExpiry(parsed, now)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= loopbackDirectLinkCacheCapacity {
+		for k, v := range c.entries {
+			if !v.expires.After(now) {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) >= loopbackDirectLinkCacheCapacity {
+			oldestKey := ""
+			var oldest time.Time
+			for k, v := range c.entries {
+				if oldestKey == "" || v.expires.Before(oldest) {
+					oldestKey, oldest = k, v.expires
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = loopbackDirectLinkEntry{url: targetURL, expiresAt: expiresAt, expires: now.Add(ttl)}
+}
+
+func (c *loopbackDirectLinkCacheStore) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = map[string]loopbackDirectLinkEntry{}
+}
+
+// resetLoopbackDirectLinkCache 清空缓存（测试用，避免用例之间互相污染）。
+func resetLoopbackDirectLinkCache() {
+	loopbackDirectLinkCache.reset()
+}
+
+// loopbackDirectLinkCacheKey 归一化播放目标后取哈希：只保留
+// scheme + host:port + path，**剔除全部 query**。
+//
+// 剔 query 的理由：sign / token / 时效参数每次换链都在变，放进 key 等于永不
+// 命中；而且签名不该被当成键长期留在内存里。归一化后同一部片的不同签名请求会
+// 落到同一条缓存，正好符合「同一条直链可复用」的语义。
+func loopbackDirectLinkCacheKey(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || u.Host == "" {
+		return ""
+	}
+	normalized := strings.ToLower(u.Scheme) + "://" + canonicalHostPort(u) + u.EscapedPath()
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:16])
+}
+
+// loopbackDirectLinkCacheTTL 读 strm.direct_link_cache_ttl（秒，默认 60，0=关闭）。
+func loopbackDirectLinkCacheTTL(ctx context.Context, repo *repository.Container) time.Duration {
+	if loopbackDirectLinkCacheTTLForTest > 0 {
+		return loopbackDirectLinkCacheTTLForTest
+	}
+	raw, ok := settingValue(ctx, repo, StrmSettingDirectLinkCacheTTL)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return loopbackDirectLinkCacheDefaultTTL
+	}
+	seconds, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	ttl := time.Duration(seconds) * time.Second
+	if ttl > loopbackDirectLinkCacheMaxTTL {
+		ttl = loopbackDirectLinkCacheMaxTTL
+	}
+	return ttl
+}
+
+// playbackTargetExpiry 从播放直链的 query 里解析 CDN 自己的过期时刻。
+//
+// 实测 123pan CDN 直链带 `t=<unix 秒>`，值恒为「请求时刻 + 7 天」；这里同时
+// 兼容 expires/expire/exp/deadline/valid_until/ts/e 这几种常见写法，并按量级
+// 识别秒 / 毫秒 / 微秒。
+//
+// 只接受「合理窗口」内的时间（now-24h .. now+30d）：某些签名参数恰好是纯数字
+// （例如业务 ID），盲目当时间戳会把缓存永久判成过期。多个候选时取最早的那个，
+// 宁可多换一次链，也不把快过期的链发出去。
+func playbackTargetExpiry(u *url.URL, now time.Time) time.Time {
+	if u == nil {
+		return time.Time{}
+	}
+	earliest := time.Time{}
+	for key, values := range u.Query() {
+		if !isPlaybackExpiryKey(key) {
+			continue
+		}
+		for _, raw := range values {
+			when, ok := parsePlaybackExpiryValue(raw, now)
+			if !ok {
+				continue
+			}
+			if earliest.IsZero() || when.Before(earliest) {
+				earliest = when
+			}
+		}
+	}
+	return earliest
+}
+
+// isPlaybackExpiryKey 判断 query 键是否可能承载过期时间。
+func isPlaybackExpiryKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "t", "ts", "e", "exp", "expire", "expires", "deadline", "valid_until":
+		return true
+	default:
+		return false
+	}
+}
+
+// parsePlaybackExpiryValue 把参数值解析成绝对时间；认不出或落在不合理窗口外
+// 一律当作「没有过期信息」。
+func parsePlaybackExpiryValue(raw string, now time.Time) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value <= 0 {
+		return time.Time{}, false
+	}
+	candidates := []time.Time{
+		time.Unix(value, 0),   // 秒
+		time.UnixMilli(value), // 毫秒
+		time.UnixMicro(value), // 微秒
+		time.Unix(0, value),   // 纳秒
+	}
+	for _, when := range candidates {
+		if when.Before(now.Add(-24*time.Hour)) || when.After(now.Add(30*24*time.Hour)) {
+			continue
+		}
+		return when, true
+	}
+	return time.Time{}, false
+}
+
+// resolveLoopbackDirectURL 把回环目标换成 CDN 直链，走「短 TTL 缓存 → 服务端
+// 跟随一次」。失败不写缓存：宁可下次重新换链，也不要把偶发故障记成结论。
+func (s *StreamService) resolveLoopbackDirectURL(ctx context.Context, raw, userAgent string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	ttl := loopbackDirectLinkCacheTTL(ctx, s.repo)
+	key := loopbackDirectLinkCacheKey(raw)
+	now := time.Now()
+	if ttl > 0 && key != "" {
+		cached, state := loopbackDirectLinkCache.get(key, now, loopbackDirectLinkCacheExpiryMargin)
+		switch state {
+		case loopbackCacheHit:
+			if s.log != nil {
+				s.log.Info("strm redirect cache_hit",
+					zap.String("target", loggablePlayTarget(raw)),
+					zap.Duration("ttl", ttl))
+			}
+			return cached, nil
+		case loopbackCacheNearExpiry:
+			if s.log != nil {
+				s.log.Info("strm redirect cache_near_expiry",
+					zap.String("target", loggablePlayTarget(raw)),
+					zap.Int("margin_seconds", int(loopbackDirectLinkCacheExpiryMargin/time.Second)))
+			}
+		default:
+			if s.log != nil {
+				s.log.Info("strm redirect cache_miss",
+					zap.String("target", loggablePlayTarget(raw)),
+					zap.Duration("ttl", ttl))
+			}
+		}
+	}
+	resolved, err := followLoopbackPlaybackTarget(ctx, s.repo, raw, userAgent)
+	if err != nil || resolved == "" {
+		return "", err
+	}
+	if ttl > 0 && key != "" {
+		loopbackDirectLinkCache.set(key, resolved, ttl, now)
+	}
+	return resolved, nil
+}
+
+// ResolveLoopbackDirectURL 是 /emby/Videos/{id}/stream 用的「一跳直连」入口：
+// 只在目标确实是本机 OpenList 端点时返回 CDN 直链，让客户端少跟随一次 302。
+//
+// 返回 "" 表示必须保持原链路（公网直链、本服务自己的播放端点、解析/跟随失败）——
+// 那些情况的处置（502、代理开关、相对化）都在下游 /api/stream 里，这里不重复。
+func (s *StreamService) ResolveLoopbackDirectURL(ctx context.Context, mediaID, userAgent string) string {
+	if s == nil || s.repo == nil || s.repo.Media == nil {
+		return ""
+	}
+	m, err := s.repo.Media.FindByID(ctx, mediaID)
+	if err != nil || m == nil {
+		return ""
+	}
+	raw := MediaSTRMTarget(m)
+	if raw == "" || !isInternalLoopbackPlayTarget(ctx, s.repo, raw) {
+		return ""
+	}
+	direct, err := s.resolveLoopbackDirectURL(ctx, raw, userAgent)
+	if err != nil || direct == "" {
+		return ""
+	}
+	return direct
+}
+
+// serveLoopbackPlaybackTarget 处置「指向本机 OpenList 端点」的播放目标。
+// handled=false 表示目标不是本机回环端点，调用方按原逻辑继续。
+//
+// 三条分支，按「不吃带宽优先」排序：
+//  1. 跟随成功 → 302 CDN 直链（只有一次 HEAD，零媒体流量）；
+//  2. 跟随失败 + strm.allow_proxy_fallback=true → 服务端转发（显式开启才用）；
+//  3. 其余 → 502 + 可操作文案，绝不偷偷代理、也绝不把回环地址交给客户端。
+func (s *StreamService) serveLoopbackPlaybackTarget(w http.ResponseWriter, r *http.Request, raw string) (bool, error) {
+	if s == nil || r == nil {
+		return false, nil
+	}
+	ctx := r.Context()
+	if !isInternalLoopbackPlayTarget(ctx, s.repo, raw) {
+		return false, nil
+	}
+	resolved, err := s.resolveLoopbackDirectURL(ctx, raw, r.Header.Get("User-Agent"))
+	if err == nil && resolved != "" {
+		if s.log != nil {
+			s.log.Info("strm redirect rewritten",
+				zap.String("from", loggablePlayTarget(raw)),
+				zap.String("to", loggablePlayTarget(resolved)))
+		}
+		setCloudRedirectNoStore(w)
+		http.Redirect(w, r, resolved, http.StatusFound)
+		return true, nil
+	}
+	if err == nil {
+		err = errors.New("回环目标没有可用的 CDN 直链")
+	}
+	allowProxy := allowLoopbackProxyFallback(ctx, s.repo)
+	if allowProxy && s.strmProxy != nil {
+		if s.log != nil {
+			s.log.Warn("strm redirect fallback",
+				zap.String("reason", "follow_failed"),
+				zap.String("proxy_fallback", "enabled"),
+				zap.String("target", loggablePlayTarget(raw)),
+				zap.Error(err))
+		}
+		proxyErr := s.strmProxy(ctx, w, r, &cloud.DirectLink{URL: strings.TrimSpace(raw)})
+		if proxyErr != nil && s.log != nil {
+			s.log.Warn("strm redirect fallback",
+				zap.String("reason", "proxy_failed"),
+				zap.String("target", loggablePlayTarget(raw)),
+				zap.Error(proxyErr))
+		}
+		return true, proxyErr
+	}
+	// 默认路径：不转发、不 302 到回环。转发会吃掉服务器带宽，必须显式开启。
+	proxyState := "disabled"
+	if allowProxy {
+		proxyState = "unavailable"
+	}
+	if s.log != nil {
+		s.log.Warn("strm redirect unavailable",
+			zap.String("reason", "follow_failed"),
+			zap.String("proxy_fallback", proxyState),
+			zap.String("target", loggablePlayTarget(raw)),
+			zap.Error(err))
+	}
+	writeCloudDirectLinkUnavailable(w)
+	return true, ErrCloudDirectLinkUnavailable
+}
+
+// avoidLoopbackRedirect 是最后一道网：任何要 302 给客户端的绝对地址，只要
+// host 是回环/通配地址就换成请求方 host。
+func (s *StreamService) avoidLoopbackRedirect(target string, r *http.Request) string {
+	u, err := url.Parse(strings.TrimSpace(target))
+	if err != nil || u == nil || !u.IsAbs() || !loopbackHostname(u.Hostname()) {
+		return target
+	}
+	rewritten := rewriteLoopbackRedirectHost(target, r)
+	if rewritten == target {
+		return target
+	}
+	if s != nil && s.log != nil {
+		s.log.Warn("strm redirect fallback",
+			zap.String("reason", "loopback_target_rewritten"),
+			zap.String("from", loggablePlayTarget(target)),
+			zap.String("to", loggablePlayTarget(rewritten)))
+	}
+	return rewritten
+}
+
+// rewriteLoopbackRedirectHost 把绝对地址的 host 换成当前请求的 host。
+func rewriteLoopbackRedirectHost(raw string, r *http.Request) string {
+	if r == nil {
+		return raw
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || !u.IsAbs() {
+		return raw
+	}
+	scheme := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if scheme == "" {
+		if r.TLS != nil {
+			scheme = "https"
+		} else {
+			scheme = "http"
+		}
+	}
+	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if host == "" {
+		host = r.Host
+	}
+	if host == "" {
+		return raw
+	}
+	u.Scheme = scheme
+	u.Host = host
+	return u.String()
+}
+
+// loggablePlayTarget 去掉查询串再进日志：CDN/OpenList 的签名与令牌都在 query
+// 里，日志只需要 scheme+host+path 就够定位。
+func loggablePlayTarget(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}

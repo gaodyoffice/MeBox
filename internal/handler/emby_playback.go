@@ -362,6 +362,15 @@ func embyVideoStreamHandler(svc *service.Container, cloudMode string) gin.Handle
 			return
 		}
 		if embyShouldRedirectVideoStreamToSTRM(c, svc, c.Param("id"), cloudMode) {
+			// 目标确实是本机 OpenList 端点时，先在这里换到 CDN 直链直接 302：
+			// 省掉 /api/stream/{id} 那一跳（高延迟线路上是一次完整往返）。
+			// 换不到就保持原链路——502、代理开关、相对化都留在下游决定，
+			// 这里绝不自己发错误码，也不改原有回退目标。
+			if direct := svc.Stream.ResolveLoopbackDirectURL(c.Request.Context(), c.Param("id"), c.GetHeader("User-Agent")); direct != "" {
+				setRedirectNoStoreHeaders(c)
+				c.Redirect(http.StatusFound, direct)
+				return
+			}
 			target := "/api/stream/" + url.PathEscape(strings.TrimSpace(c.Param("id")))
 			if token := embyPlaybackRedirectToken(c, svc); token != "" {
 				target = embyAppendAPIKey(target, token)
