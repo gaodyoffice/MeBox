@@ -163,33 +163,72 @@ func preferExistingLocalizedEpisodeTitle(m *model.Media, lib *model.Library, mat
 	match.Title = title
 }
 
+// fanartFillOnly 默认 true：配置缺失（nil 指针）或 cfg 为 nil 时按「只填空」
+// 处理，避免存量部署在升级后突然被 fanart 图覆盖 TMDb 主图。
+func (s *ScraperService) fanartFillOnly() bool {
+	if s == nil || s.cfg == nil || s.cfg.Fanart.FillOnly == nil {
+		return true
+	}
+	return *s.cfg.Fanart.FillOnly
+}
+
+func (s *ScraperService) logFanartArtworkPick(kind, lang, rawURL, reason string) {
+	if s == nil || s.log == nil {
+		return
+	}
+	lang = normalizeArtworkLang(lang)
+	if lang == "" {
+		lang = "none"
+	}
+	s.log.Info("fanart artwork picked",
+		zap.String("kind", kind),
+		zap.String("lang", lang),
+		zap.String("reason", reason),
+		zap.String("image", fanartLogRef(rawURL)))
+}
+
 func (s *ScraperService) applyFanartArtwork(ctx context.Context, match *Match) {
 	if s == nil || s.fanart == nil || !s.fanart.Enabled() || match == nil {
 		return
 	}
-	apply := func(a *Artwork) {
-		if a == nil {
-			return
-		}
-		if a.Poster != "" {
-			match.PosterURL = a.Poster
-		}
-		if a.Backdrop != "" {
-			match.BackdropURL = a.Backdrop
-		}
-	}
 	if match.TMDbID > 0 {
 		if a, err := s.fanart.MovieArtwork(ctx, match.TMDbID); err == nil {
-			apply(a)
+			s.mergeFanartArtwork(a, match)
 		} else {
 			s.log.Debug("fanart movie artwork failed", zap.Int("tmdb_id", match.TMDbID), zap.Error(err))
 		}
 	}
 	if strings.TrimSpace(match.TheTVDBID) != "" {
 		if a, err := s.fanart.TVArtwork(ctx, strings.TrimSpace(match.TheTVDBID)); err == nil {
-			apply(a)
+			s.mergeFanartArtwork(a, match)
 		} else {
 			s.log.Debug("fanart tv artwork failed", zap.String("thetvdb_id", match.TheTVDBID), zap.Error(err))
 		}
 	}
+}
+
+// mergeFanartArtwork 把一组 Fanart.tv 图合并进 match。fill_only（默认）时
+// 只在 TMDb 没给主图的情况下填补，已有图不覆盖；fill_only=false 回到旧行为
+// （无条件覆盖）。选图本身在 FanartProvider 里完成（语言优先级 + likes）。
+func (s *ScraperService) mergeFanartArtwork(a *Artwork, match *Match) {
+	if a == nil || match == nil {
+		return
+	}
+	fillOnly := s.fanartFillOnly()
+	// 只填空：目标字段已有值（TMDb 给的）就保留，空才用 fanart 的图。
+	apply := func(kind, url, lang, current string) string {
+		if strings.TrimSpace(url) == "" {
+			return current
+		}
+		reason := "lang_priority"
+		if fillOnly && strings.TrimSpace(current) != "" {
+			reason = "fill_only_skip"
+			s.logFanartArtworkPick(kind, lang, url, reason)
+			return current
+		}
+		s.logFanartArtworkPick(kind, lang, url, reason)
+		return url
+	}
+	match.PosterURL = apply("poster", a.Poster, a.PosterLang, match.PosterURL)
+	match.BackdropURL = apply("backdrop", a.Backdrop, a.BackdropLang, match.BackdropURL)
 }

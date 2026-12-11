@@ -120,6 +120,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("transcoder.max_concurrent", 1)
 	v.SetDefault("transcoder.idle_timeout_seconds", 120)
 
+	// Fanart.tv 选图：语言优先（zh,en），只补空缺不覆盖 TMDb 主图。
+	v.SetDefault("fanart.poster_lang", "zh,en")
+	v.SetDefault("fanart.fill_only", true)
+
 	// API Config 默认设置
 	v.SetDefault("api_config.auto_encrypt", true)
 	v.SetDefault("api_config.default_timeout", 30)

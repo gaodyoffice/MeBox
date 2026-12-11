@@ -15,6 +15,17 @@ type Config struct {
 	ApiConfig    ApiConfigConfig    `mapstructure:"api_config"`
 	Organizer    OrganizerConfig    `mapstructure:"organizer"`
 	License      LicenseConfig      `mapstructure:"license"`
+	Fanart       FanartConfig       `mapstructure:"fanart"`
+}
+
+// FanartConfig 控制 Fanart.tv 选图与写回策略。
+type FanartConfig struct {
+	// PosterLang 是图片语言优先级，逗号分隔；默认 "zh,en"，层内按 likes 降序。
+	PosterLang string `mapstructure:"poster_lang"`
+	// FillOnly 为 true（默认）时只用 Fanart.tv 的图填补 TMDb 空缺的主图，
+	// 已有的 TMDb poster / backdrop 不覆盖。用指针区分「未配置」（按 true
+	// 处理）与显式关闭；显式 false 回到旧的无条件覆盖行为。
+	FillOnly *bool `mapstructure:"fill_only"`
 }
 
 // ApiConfigConfig API 配置相关设置。
