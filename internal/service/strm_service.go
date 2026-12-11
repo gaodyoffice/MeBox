@@ -81,7 +81,7 @@ var StrmSettingDefs = map[string]struct {
 	StrmSettingDownloadThreads:    {Default: "6", Label: "下载队列线程数", Kind: "number", Help: "OpenList/CloudDrive2 元数据下载并发数（115 独立限速为 3）"},
 	StrmSettingUploadThreads:      {Default: "2", Label: "上传队列线程数", Kind: "number", Help: "元数据上传并发数"},
 	StrmSettingAllowProxyFallback: {Default: "false", Label: "允许服务端转发媒体流量（兜底）", Kind: "bool", Help: "关闭（默认）：服务端换不到直链时直接报错，不占用服务器带宽；开启后由本服务反向代理转发视频流（画质不变，但上行带宽与 CPU 由服务器承担）"},
-	StrmSettingDirectLinkCacheTTL: {Default: "60", Label: "直链缓存秒数", Kind: "number", Help: "本机 OpenList 目标换到的 CDN 直链缓存多久（秒）；0 表示不缓存，每次都重新探测。缓存只存换链成功的结果"},
+	StrmSettingDirectLinkCacheTTL: {Default: "1800", Label: "直链缓存秒数", Kind: "number", Help: "本机 OpenList 目标换到的 CDN 直链缓存多久（秒，默认 1800=30 分钟，上限 86400）；0 表示不缓存，每次都重新探测。缓存只存换链成功的结果，且剩余寿命不足 30 秒的链会被丢弃"},
 }
 
 // StrmAccountSecretKeys 是账号配置中需要加密存储的字段。

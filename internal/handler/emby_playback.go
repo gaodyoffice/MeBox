@@ -92,6 +92,12 @@ func embyPrewarmPlaybackTargets(svc *service.Container, c *gin.Context, out map[
 			if raw == "" || !service.IsStrmMediaRow(m) {
 				return
 			}
+			// 回环目标（.strm 里写死了本机 OpenList 端点）必须走「会写直链缓存」
+			// 的入口：ResolvePlayTargetWithUA 对这类绝对地址只是原样透传，不换链
+			// 也不进缓存，预热等于空跑。
+			if svc.Stream != nil {
+				svc.Stream.PrewarmLoopbackDirectURL(ctx, m, userAgent)
+			}
 			// 解析结果由 strm 层按 pickcode+UA 缓存；已缓存时这里是空转。
 			_, _ = svc.Strm.ResolvePlayTargetWithUA(ctx, raw, userAgent)
 		}(mediaID)

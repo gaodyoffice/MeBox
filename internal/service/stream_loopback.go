@@ -18,6 +18,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/truewhile/MeBox/internal/model"
 	"github.com/truewhile/MeBox/internal/repository"
 	"github.com/truewhile/MeBox/internal/service/cloud"
 )
@@ -44,12 +45,15 @@ const (
 	// loopbackDirectLinkCacheCapacity 是「回环目标 → CDN 直链」缓存条数上限。
 	// 256 条覆盖一个媒体库的常见播放面（每条约 200 字节），超出按最早过期淘汰。
 	loopbackDirectLinkCacheCapacity = 256
-	// loopbackDirectLinkCacheDefaultTTL 是缓存默认寿命。CDN 直链本身有几十分钟
-	// 有效期，60 秒只用来吃掉「起播 + 拖动重连 + 多客户端同片」这类集中请求。
-	loopbackDirectLinkCacheDefaultTTL = 60 * time.Second
-	// loopbackDirectLinkCacheMaxTTL 是设置项的上限：超过这个值就没有意义了，
-	// 直链本身可能已经过期，缓存住反而把「过期链」发给客户端。
-	loopbackDirectLinkCacheMaxTTL = time.Hour
+	// loopbackDirectLinkCacheDefaultTTL 是缓存默认寿命。实测（2026-12-11）：
+	// OpenList 302 出来的 CDN 直链带 `t=<unix 秒>`，值恒为「请求时刻 + 168h」，
+	// 即直链自身有效期 7 天；而现场换链平均 406ms（MeBox 自身只占 8ms），是起播
+	// 慢的主因。60 秒缓存纯属浪费，取 30 分钟：足够覆盖「同一部片重连/续播/多人
+	// 同时看」，又不至于把可能被上游提前作废的链留太久。
+	loopbackDirectLinkCacheDefaultTTL = 30 * time.Minute
+	// loopbackDirectLinkCacheMaxTTL 是设置项上限：直链自身活 7 天，允许管理员
+	// 放宽到 24 小时；再长没有意义，缓存住反而把「过期链」发给客户端。
+	loopbackDirectLinkCacheMaxTTL = 24 * time.Hour
 	// loopbackDirectLinkCacheExpiryMargin 是「CDN 自己快过期」的余量：命中的链
 	// 剩余寿命不足 30 秒就当作未命中重新换一次，避免客户端刚起播就被 CDN 403。
 	loopbackDirectLinkCacheExpiryMargin = 30 * time.Second
@@ -408,7 +412,8 @@ func loopbackDirectLinkCacheKey(raw string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// loopbackDirectLinkCacheTTL 读 strm.direct_link_cache_ttl（秒，默认 60，0=关闭）。
+// loopbackDirectLinkCacheTTL 读 strm.direct_link_cache_ttl（秒，默认 1800=30 分钟，
+// 0=关闭；超上限夹到 24 小时）。
 func loopbackDirectLinkCacheTTL(ctx context.Context, repo *repository.Container) time.Duration {
 	if loopbackDirectLinkCacheTTLForTest > 0 {
 		return loopbackDirectLinkCacheTTLForTest
@@ -549,15 +554,38 @@ func (s *StreamService) ResolveLoopbackDirectURL(ctx context.Context, mediaID, u
 	if err != nil || m == nil {
 		return ""
 	}
-	raw := MediaSTRMTarget(m)
-	if raw == "" || !isInternalLoopbackPlayTarget(ctx, s.repo, raw) {
-		return ""
-	}
-	direct, err := s.resolveLoopbackDirectURL(ctx, raw, userAgent)
-	if err != nil || direct == "" {
+	direct, ok := s.loopbackDirectURLForMedia(ctx, m, userAgent)
+	if !ok {
 		return ""
 	}
 	return direct
+}
+
+// PrewarmLoopbackDirectURL 把（已在手上的）媒体行的回环目标换链并写进直链缓存。
+//
+// PlaybackInfo 之后播放器通常还要 1–2 秒才请求 /stream；把换链（实测平均 406ms）
+// 挪进这段空档，起播就只剩纯网络耗时。返回 false 表示这条条目不需要/没预热成功，
+// 调用方照旧走自己的链路。失败静默：预热只是优化。
+func (s *StreamService) PrewarmLoopbackDirectURL(ctx context.Context, m *model.Media, userAgent string) bool {
+	_, ok := s.loopbackDirectURLForMedia(ctx, m, userAgent)
+	return ok
+}
+
+// loopbackDirectURLForMedia 是 ResolveLoopbackDirectURL / PrewarmLoopbackDirectURL
+// 共用的实现：只处理「回环内部端点」目标，换链结果会进直链缓存。
+func (s *StreamService) loopbackDirectURLForMedia(ctx context.Context, m *model.Media, userAgent string) (string, bool) {
+	if s == nil || m == nil {
+		return "", false
+	}
+	raw := MediaSTRMTarget(m)
+	if raw == "" || !isInternalLoopbackPlayTarget(ctx, s.repo, raw) {
+		return "", false
+	}
+	direct, err := s.resolveLoopbackDirectURL(ctx, raw, userAgent)
+	if err != nil || direct == "" {
+		return "", false
+	}
+	return direct, true
 }
 
 // serveLoopbackPlaybackTarget 处置「指向本机 OpenList 端点」的播放目标。

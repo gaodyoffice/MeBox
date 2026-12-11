@@ -659,6 +659,71 @@ func TestLoopbackEmbyStreamRedirectsStraightToCDN(t *testing.T) {
 	}
 }
 
+// 默认值：实测 CDN 直链自身有效期 7 天（`t` = 请求时刻 + 168h），而现场换链平均
+// 406ms 是起播慢的主因，所以默认缓存 30 分钟；上限放宽到 24 小时，0 表示关闭。
+func TestLoopbackDefaultTTLIsThirtyMinutes(t *testing.T) {
+	withLoopbackCacheTTL(t, 0)
+	repos := directRedirectTestRepo(t)
+
+	if got := loopbackDirectLinkCacheTTL(t.Context(), repos); got != 30*time.Minute {
+		t.Fatalf("default ttl = %v, want 30m", got)
+	}
+	if err := repos.Setting.Set(t.Context(), StrmSettingDirectLinkCacheTTL, "0"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loopbackDirectLinkCacheTTL(t.Context(), repos); got != 0 {
+		t.Fatalf("ttl=0 -> %v, want 0 (cache disabled)", got)
+	}
+}
+
+// 超过上限的配置被夹到 24 小时。
+func TestLoopbackTTLClampedToMax(t *testing.T) {
+	withLoopbackCacheTTL(t, 0)
+	repos := directRedirectTestRepo(t)
+	if err := repos.Setting.Set(t.Context(), StrmSettingDirectLinkCacheTTL, "999999999"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loopbackDirectLinkCacheTTL(t.Context(), repos); got != 24*time.Hour {
+		t.Fatalf("ttl = %v, want the 24h cap", got)
+	}
+}
+
+// PlaybackInfo 的预热必须真的把直链写进缓存：预热之后 /stream 只应该再看到缓存
+// 命中，假 OpenList 总共只收到 1 次 HEAD（来自预热）。
+func TestLoopbackPrewarmFillsDirectLinkCache(t *testing.T) {
+	withLoopbackCacheTTL(t, 0)
+	cdn := cdnWithExpiry(10 * time.Minute)
+	srv, hits := fakeOpenListRedirect(t, cdn)
+
+	repos := directRedirectTestRepo(t)
+	if err := repos.Setting.Set(t.Context(), StrmSettingBaseURL, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	seedCloudSTRMMedia(t, repos, "loop-prewarm", srv.URL+"/d/library/SHOW-1001.mkv")
+	svc := NewStreamService(&config.Config{}, zap.NewNop(), repos, nil)
+
+	// 模拟 embyPrewarmPlaybackTargets 的后台 goroutine。
+	m, err := repos.Media.FindByID(t.Context(), "loop-prewarm")
+	if err != nil || m == nil {
+		t.Fatalf("load media: %v", err)
+	}
+	if !svc.PrewarmLoopbackDirectURL(t.Context(), m, "RodelPlayer/2.0") {
+		t.Fatal("prewarm returned false, want the loopback target resolved")
+	}
+	if n := atomic.LoadInt32(hits); n != 1 {
+		t.Fatalf("HEAD after prewarm = %d, want 1", n)
+	}
+
+	// 播放请求必须命中缓存：不再打 OpenList，直接 302 到同一条 CDN 直链。
+	code, loc := serveAndLocation(t, svc, "loop-prewarm")
+	if code != http.StatusFound || loc != cdn {
+		t.Fatalf("stream -> %d %q, want 302 to the prewarmed CDN link", code, loc)
+	}
+	if n := atomic.LoadInt32(hits); n != 1 {
+		t.Fatalf("HEAD after playback = %d, want 1 total (prewarm result must be reused)", n)
+	}
+}
+
 // 换不到直链时 /emby 层必须保持原样（仍 302 到 /api/stream/:id），错误与代理
 // 开关都留给下游决定：这里返回空，下游才会给 502。
 func TestLoopbackEmbyStreamFallsBackToAPIStreamOnResolveFailure(t *testing.T) {
