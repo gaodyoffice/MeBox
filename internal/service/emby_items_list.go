@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -288,10 +287,15 @@ func (e *EmbyService) collapseMediaVersionRows(ctx context.Context, rows []model
 	if len(rows) < 2 {
 		return rows
 	}
+	// 成人 vouch 需要整批上下文：同一番号只要有一个分片被刮削确认为成人内容，
+	// 未刮削的分片也要按番号折叠。与 Web 的 groupMediaVersions 同做法——先拿到
+	// 整批再逐行算键，否则「一个分片刮削成功、其余 pending」会把同一部片拆成
+	// 两张卡。
+	vouched := adultCodesVouchedByNSFW(rows)
 	out := make([]model.Media, 0, len(rows))
 	indexByKey := make(map[string]int, len(rows))
 	for i := range rows {
-		e.mergeCollapsedMediaRow(ctx, &out, indexByKey, &rows[i])
+		e.mergeCollapsedMediaRow(&out, indexByKey, &rows[i], vouched)
 	}
 	return out
 }
@@ -299,8 +303,8 @@ func (e *EmbyService) collapseMediaVersionRows(ctx context.Context, rows []model
 // mergeCollapsedMediaRow 把一行并入折叠结果：同一版本键只留一张卡，遇到更好
 // 的版本就地替换（位置不变，顺序仍是首次出现的顺序）。整页折叠与分批补取
 // 共用这一步，保证两条路径对「哪些行算同一张卡」给出完全一致的答案。
-func (e *EmbyService) mergeCollapsedMediaRow(ctx context.Context, cards *[]model.Media, indexByKey map[string]int, row *model.Media) {
-	key := e.mediaVersionKey(ctx, row)
+func (e *EmbyService) mergeCollapsedMediaRow(cards *[]model.Media, indexByKey map[string]int, row *model.Media, vouched map[string]bool) {
+	key := e.mediaVersionKeyWithVouch(row, vouched)
 	if key == "" {
 		*cards = append(*cards, *row)
 		return
@@ -326,6 +330,12 @@ func (e *EmbyService) collapseMediaVersionPage(ctx context.Context, q *gorm.DB, 
 	if rawTotal <= 0 {
 		return nil, true, nil
 	}
+	// 分批折叠看不到整批上下文，先把成人 vouch 集合扫出来（只取算番号用得上
+	// 的列），否则同一番号的分片分散在不同批里时会被拆成两张卡。
+	vouched, err := e.adultVouchCodesForRows(ctx, q, order)
+	if err != nil {
+		return nil, false, err
+	}
 	need := start + limit
 	if limit <= 0 {
 		// limit<=0 表示整列都要，上限就是未折叠的行数。
@@ -348,7 +358,7 @@ func (e *EmbyService) collapseMediaVersionPage(ctx context.Context, q *gorm.DB, 
 			return nil, false, err
 		}
 		for i := range rows {
-			e.mergeCollapsedMediaRow(ctx, &cards, indexByKey, &rows[i])
+			e.mergeCollapsedMediaRow(&cards, indexByKey, &rows[i], vouched)
 		}
 		fetched += len(rows)
 		if len(rows) < batch || fetched >= rawTotal {
@@ -365,35 +375,37 @@ func (e *EmbyService) collapseMediaVersionPage(ctx context.Context, q *gorm.DB, 
 	}
 }
 
-// collapsedMediaVersionCount 数折叠后的卡片数。折叠键由 mediaVersionKey 在
-// Go 侧算（含库合并、特典目录判定），SQL 里没法 GROUP BY 出来，所以只取组键
-// 用得上的列分批扫一遍，不把整行读进内存。
-func (e *EmbyService) collapsedMediaVersionCount(ctx context.Context, q *gorm.DB, order string) (int, error) {
-	const batchSize = 1000
-	keys := make(map[string]struct{}, batchSize)
+// adultVouchCodesForRows 扫一遍过滤后的完整结果集，收集「已被刮削确认为成人
+// 内容」的番号（adultCodesVouchedByNSFW 的输入口径与本函数一致）。
+//
+// 折叠按批推进，单批看不到整批：同一番号的分片散在不同批里时，先处理到的未
+// 刮削分片会被当成普通条目单独成卡。Web 的 groupMediaVersions 先拿到整批
+// items 再逐条算键，这里同样先扫出 vouch 集合再逐行算键，两边口径才一致。
+// 只取算番号用得上的列，不把整行读进内存。
+func (e *EmbyService) adultVouchCodesForRows(ctx context.Context, q *gorm.DB, order string) (map[string]bool, error) {
+	const batchSize = 2000
+	vouched := make(map[string]bool)
 	fetched := 0
 	for {
 		var rows []model.Media
 		err := q.Session(&gorm.Session{}).
-			Select("media.id, media.library_id, media.title, media.original_name, media.year, media.season_num, media.episode_num, media.episode_fraction, media.path, media.tm_db_id, media.bangumi_id").
+			// adultCodesVouchedByNSFW 只收 nsfw=true 的行：先把候选集压到已确认为
+			// 成人内容的那一小撮，普通影视库这条查询直接返回 0 行。
+			Where("media.nsfw = ?", true).
+			Select("media.id, media.library_id, media.path, media.original_name, media.title, media.nsfw").
 			Order(order).
 			Offset(fetched).
 			Limit(batchSize).
 			Find(&rows).Error
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		for i := range rows {
-			key := e.mediaVersionKey(ctx, &rows[i])
-			if key == "" {
-				// 没有折叠键的行各自算一张卡，与 mergeCollapsedMediaRow 一致。
-				key = fmt.Sprintf("\x00row:%d", fetched+i)
-			}
-			keys[key] = struct{}{}
+		for code := range adultCodesVouchedByNSFW(rows) {
+			vouched[code] = true
 		}
 		fetched += len(rows)
 		if len(rows) < batchSize {
-			return len(keys), nil
+			return vouched, nil
 		}
 	}
 }
